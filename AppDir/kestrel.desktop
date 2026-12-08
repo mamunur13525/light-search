@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Kestrel
+Exec=kestrel
+Icon=kestrel
+Type=Application
+Categories=Utility;
+StartupNotify=true

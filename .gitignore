@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+
+# Generated AppImage and packaging tool
+/Kestrel-*.AppImage
+/appimagetool
+/AppDir/usr/bin/kestrel
+vendor/**/.cargo-ok
+vendor/**/.cargo_vcs_info.json
+
+# Local editor and operating-system files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

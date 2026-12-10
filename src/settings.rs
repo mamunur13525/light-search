@@ -24,6 +24,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_web_search_url() -> String {
+    "https://www.google.com/search?q=%s".to_string()
+}
+
 const SETTINGS_VERSION: u32 = 2;
 
 fn default_settings_version() -> u32 {
@@ -41,6 +45,15 @@ pub struct KestrelSettings {
     pub index_files: bool,
     #[serde(default = "default_true")]
     pub index_emojis: bool,
+    /// Show a "Search the web for …" row at the bottom of the results.
+    #[serde(default = "default_true")]
+    pub web_search: bool,
+    /// Search URL template; `%s` is replaced with the escaped query.
+    #[serde(default = "default_web_search_url")]
+    pub web_search_url: String,
+    /// Install/enable the tiny GNOME Shell window-focus helper automatically.
+    #[serde(default = "default_true")]
+    pub gnome_helper: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     pub dark_mode: bool,
@@ -87,6 +100,9 @@ impl Default for KestrelSettings {
             index_apps: true,
             index_files: true,
             index_emojis: true,
+            web_search: true,
+            web_search_url: default_web_search_url(),
+            gnome_helper: true,
             // The window close button should really close Kestrel by default.
             // Users who want a tray-resident app can opt in from Settings.
             close_to_tray: false,

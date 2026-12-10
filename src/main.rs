@@ -1,6 +1,7 @@
 mod app;
 mod clipboard;
 mod emoji;
+mod gnome;
 mod icons;
 mod lookups;
 mod math;
@@ -298,15 +299,21 @@ fn main() -> eframe::Result<()> {
         if send_ipc_command("tray") {
             return Ok(());
         }
+        let tray_settings = settings::load_settings();
+        if tray_settings.desktop_environment == "GNOME" && tray_settings.gnome_helper {
+            let _ = gnome::ensure_helper();
+        }
         let _ = std::fs::remove_file(SOCKET_PATH);
-        let listener = UnixListener::bind(SOCKET_PATH)
-            .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+        let listener =
+            UnixListener::bind(SOCKET_PATH).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
         tray::spawn_light_tray();
         log_msg("Started lightweight tray host (no Egui window)");
         for stream in listener.incoming().flatten() {
             let mut stream = stream;
             let mut buf = String::new();
-            if stream.read_to_string(&mut buf).is_err() { continue; }
+            if stream.read_to_string(&mut buf).is_err() {
+                continue;
+            }
             match buf.trim() {
                 "settings" => spawn_kestrel_process(&["--settings-window"]),
                 "clipboard" => spawn_kestrel_process(&["--clipboard-window"]),
@@ -373,7 +380,11 @@ fn main() -> eframe::Result<()> {
     // private socket. The Spotlight's socket is what allows the shortcut to
     // toggle an already-open search bar.
     if !utility_window {
-        let socket_path = if spotlight_only { SPOTLIGHT_SOCKET_PATH } else { SOCKET_PATH };
+        let socket_path = if spotlight_only {
+            SPOTLIGHT_SOCKET_PATH
+        } else {
+            SOCKET_PATH
+        };
         spawn_ipc_listener(socket_path, ipc_tx, ctx_holder.clone());
     }
 
@@ -393,7 +404,10 @@ fn main() -> eframe::Result<()> {
             },
         )
     } else {
-        let main_visible = matches!(requested_mode, "settings" | "clipboard" | "settings-window" | "clipboard-window");
+        let main_visible = matches!(
+            requested_mode,
+            "settings" | "clipboard" | "settings-window" | "clipboard-window"
+        );
         (
             "Kestrel",
             eframe::NativeOptions {

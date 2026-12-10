@@ -1,5 +1,6 @@
 use crate::clipboard::{self, ClipboardEntry, SharedClipboard};
 use crate::emoji::{search_emojis, EmojiEntry};
+use crate::gnome::{self, HelperStatus};
 use crate::icons::IconStore;
 use crate::lookups::{self, LookupResult};
 use crate::math::{evaluate_math, parse_unit_conversion};
@@ -44,6 +45,51 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Percent-encode a search term for use in a query string.
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    out
+}
+
+/// Recognise complete URLs and bare domains/IPs so the bottom result can open
+/// them directly instead of feeding them to a search engine.
+fn url_from_query(query: &str) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() || query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if query.starts_with("http://") || query.starts_with("https://") {
+        return Some(query.to_string());
+    }
+    if query.starts_with("localhost") || query.starts_with("127.") {
+        return Some(format!("http://{}", query));
+    }
+    if let Some(rest) = query.strip_prefix("www.") {
+        return Some(format!("https://{}", rest));
+    }
+
+    let host = query.split('/').next().unwrap_or("");
+    let tld = host.rsplit('.').next().unwrap_or("");
+    if host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && tld.len() >= 2
+        && tld.chars().all(|ch| ch.is_ascii_alphabetic())
+    {
+        return Some(format!("https://{}", query));
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Spotlight,
@@ -81,7 +127,11 @@ impl ShortcutDraft {
         let mut shift = false;
         let mut key_name = "Space".to_string();
 
-        let parts: Vec<&str> = combo.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        let parts: Vec<&str> = combo
+            .split('+')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
         if let Some((last, mods)) = parts.split_last() {
             for m in mods {
                 match m.to_lowercase().as_str() {
@@ -149,6 +199,11 @@ enum ResultRow {
         subtitle: String,
         command: String,
     },
+    Web {
+        title: String,
+        subtitle: String,
+        url: String,
+    },
     Clip(ClipboardEntry),
 }
 
@@ -202,6 +257,7 @@ pub struct KestrelApp {
     active_lookup: Option<LookupResult>,
     toast: Option<String>,
     clipboard_filter: String,
+    gnome_helper: HelperStatus,
 }
 
 impl KestrelApp {
@@ -240,7 +296,8 @@ impl KestrelApp {
         };
         let (lookup_tx, lookup_rx) = mpsc::channel();
 
-        let hotkey_manager = if !spotlight_only && !utility_window
+        let hotkey_manager = if !spotlight_only
+            && !utility_window
             && std::env::var_os("DISPLAY").is_some()
             && !is_wayland_session()
         {
@@ -289,6 +346,17 @@ impl KestrelApp {
             });
         }
 
+        // On GNOME, install the tiny companion Shell extension that lets us
+        // focus an already-open window.  It becomes live on the next login.
+        let (gnome_helper, gnome_helper_installed) =
+            if settings.desktop_environment == "GNOME" && settings.gnome_helper {
+                gnome::ensure_helper()
+            } else if settings.desktop_environment == "GNOME" {
+                (gnome::status(), false)
+            } else {
+                (HelperStatus::Unsupported, false)
+            };
+
         let mut app = Self {
             view: initial_view,
             actions_only,
@@ -325,7 +393,13 @@ impl KestrelApp {
             active_lookup: None,
             toast: None,
             clipboard_filter: String::new(),
+            gnome_helper,
         };
+        if gnome_helper_installed {
+            app.toast = Some(
+                "GNOME focus helper installed — log out and back in once to activate it".into(),
+            );
+        }
         app.apply_theme(&cc.egui_ctx);
         app.reregister_hotkeys();
         crate::log_msg(&format!(
@@ -531,9 +605,17 @@ impl KestrelApp {
         let only_actions = self.actions_only || raw.starts_with('>');
         let only_clipboard = raw.starts_with('@');
         let only_files = raw.starts_with('/');
-        let q = raw.trim_start_matches(['>', '@', '/']).trim();
+        let only_web = raw.starts_with('?');
+        let q = raw.trim_start_matches(['>', '@', '/', '?']).trim();
         let q_low = q.to_lowercase();
         let mut sections: Vec<ResultSection> = Vec::new();
+
+        if only_web {
+            if let Some(row) = self.web_row(q, true) {
+                ResultSection::push(&mut sections, "Web", vec![row]);
+            }
+            return sections;
+        }
 
         if only_clipboard {
             let mut rows = Vec::new();
@@ -621,7 +703,8 @@ impl KestrelApp {
 
         let mut quick = Vec::new();
         for qk in &self.settings.quick_keys {
-            if qk.trigger.to_lowercase().contains(&q_low) || qk.label.to_lowercase().contains(&q_low)
+            if qk.trigger.to_lowercase().contains(&q_low)
+                || qk.label.to_lowercase().contains(&q_low)
             {
                 quick.push(ResultRow::QuickKey {
                     label: qk.label.clone(),
@@ -666,14 +749,55 @@ impl KestrelApp {
             ResultSection::push(&mut sections, "Clipboard", clips);
         }
 
-        // Keep the list snappy: at most 18 rows in total.
-        let mut budget = 18usize;
+        // Keep the list snappy: at most 18 rows in total, with the "search the
+        // web" row always kept as the final result.
+        let web = self.web_row(q, false);
+        let mut budget = if web.is_some() { 17usize } else { 18usize };
         for section in &mut sections {
             section.rows.truncate(budget);
             budget = budget.saturating_sub(section.rows.len());
         }
         sections.retain(|s| !s.rows.is_empty());
+        if let Some(row) = web {
+            ResultSection::push(&mut sections, "Web", vec![row]);
+        }
         sections
+    }
+
+    /// The bottom "search the web" result.  A URL-looking query opens the URL
+    /// directly; everything else goes through the configured search engine.
+    fn web_row(&self, query: &str, force: bool) -> Option<ResultRow> {
+        if !force && !self.settings.web_search {
+            return None;
+        }
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+
+        if let Some(url) = url_from_query(query) {
+            return Some(ResultRow::Web {
+                title: format!("Open “{}”", query),
+                subtitle: "Open in your default browser".to_string(),
+                url,
+            });
+        }
+
+        let template = self.settings.web_search_url.trim();
+        if template.is_empty() {
+            return None;
+        }
+        let url = template.replace("%s", &percent_encode(query));
+        let engine = template
+            .split("//")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("your browser");
+        Some(ResultRow::Web {
+            title: format!("Search the web for “{}”", query),
+            subtitle: format!("Open in your default browser · {}", engine),
+            url,
+        })
     }
 
     fn dismiss_spotlight(&mut self, ctx: &egui::Context) {
@@ -693,15 +817,12 @@ impl KestrelApp {
             }
             ResultRow::App(app) => {
                 let verb = focus_or_launch_app(app, force_new_window);
-                self.toast = Some(format!(
-                    "{} {}",
-                    if verb == "focused" {
-                        "Focused"
-                    } else {
-                        "Launched"
-                    },
-                    app.name
-                ));
+                let action = match verb {
+                    "focused" => "Focused",
+                    "new-window" => "Opened a new window of",
+                    _ => "Launched",
+                };
+                self.toast = Some(format!("{} {}", action, app.name));
                 self.dismiss_spotlight(ctx);
             }
             ResultRow::Emoji(em) => {
@@ -736,6 +857,11 @@ impl KestrelApp {
                     self.toast = Some(format!("Executed {}", title));
                     self.dismiss_spotlight(ctx);
                 }
+            }
+            ResultRow::Web { url, .. } => {
+                open_path_xdg(url);
+                self.toast = Some("Opened in your browser".into());
+                self.dismiss_spotlight(ctx);
             }
             ResultRow::Clip(entry) => {
                 clipboard::copy_text(&entry.content);
@@ -857,7 +983,11 @@ fn egui_key_to_name(key: Key) -> Option<String> {
         Key::Escape => return None,
         _ => {
             let dbg = format!("{:?}", key);
-            if dbg.contains("Super") || dbg.contains("Shift") || dbg.contains("Control") || dbg.contains("Alt") {
+            if dbg.contains("Super")
+                || dbg.contains("Shift")
+                || dbg.contains("Control")
+                || dbg.contains("Alt")
+            {
                 return None;
             }
             dbg
@@ -933,10 +1063,7 @@ impl eframe::App for KestrelApp {
                 }
                 if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, buf) {
                     let res = img.save(&path);
-                    crate::log_msg(&format!(
-                        "DEBUG screenshot {}x{} save={:?}",
-                        w, h, res
-                    ));
+                    crate::log_msg(&format!("DEBUG screenshot {}x{} save={:?}", w, h, res));
                 }
             }
             self.shot_ticks += 1;
@@ -1090,11 +1217,13 @@ impl eframe::App for KestrelApp {
         };
 
         if self.visible {
-            egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.view {
-                ActiveView::Spotlight => self.render_spotlight_ui(ctx, ui),
-                ActiveView::Clipboard => self.render_clipboard(ctx, ui),
-                ActiveView::Settings => self.render_settings(ctx, ui),
-            });
+            egui::CentralPanel::default()
+                .frame(frame)
+                .show(ctx, |ui| match self.view {
+                    ActiveView::Spotlight => self.render_spotlight_ui(ctx, ui),
+                    ActiveView::Clipboard => self.render_clipboard(ctx, ui),
+                    ActiveView::Settings => self.render_settings(ctx, ui),
+                });
         }
 
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1133,10 +1262,7 @@ impl KestrelApp {
                 let painter = ui.painter();
                 painter.circle_stroke(center, 7.2, Stroke::new(2.2_f32, accent));
                 painter.line_segment(
-                    [
-                        center + Vec2::new(5.4, 5.4),
-                        center + Vec2::new(10.6, 10.6),
-                    ],
+                    [center + Vec2::new(5.4, 5.4), center + Vec2::new(10.6, 10.6)],
                     Stroke::new(2.6_f32, accent),
                 );
                 ui.add_space(ICON_GAP);
@@ -1197,7 +1323,13 @@ impl KestrelApp {
             Self::section_label(ui, "Calculator", weak_color);
             card_frame(card_bg, card_border).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("=").monospace().strong().color(accent).size(16.0));
+                    ui.label(
+                        RichText::new("=")
+                            .monospace()
+                            .strong()
+                            .color(accent)
+                            .size(16.0),
+                    );
                     ui.label(RichText::new(format!("{} =", math_res.expression)).weak());
                     ui.label(
                         RichText::new(&math_res.formatted)
@@ -1238,11 +1370,8 @@ impl KestrelApp {
                             .size(16.0),
                     );
                     ui.label(
-                        RichText::new(format!(
-                            "{} {} -> {} =",
-                            unit.amount, unit.from, unit.to
-                        ))
-                        .weak(),
+                        RichText::new(format!("{} {} -> {} =", unit.amount, unit.from, unit.to))
+                            .weak(),
                     );
                     ui.label(
                         RichText::new(&unit.formatted)
@@ -1273,12 +1402,9 @@ impl KestrelApp {
                     rate,
                 } => {
                     ui.label(
-                        RichText::new(format!(
-                            "{:.2} {} = {:.2} {}",
-                            amount, from, converted, to
-                        ))
-                        .strong()
-                        .size(16.0),
+                        RichText::new(format!("{:.2} {} = {:.2} {}", amount, from, converted, to))
+                            .strong()
+                            .size(16.0),
                     );
                     ui.label(
                         RichText::new(format!("1 {} = {:.4} {}", from, rate, to))
@@ -1404,6 +1530,8 @@ impl KestrelApp {
         let sections = self.build_results();
         let total_rows: usize = sections.iter().map(|s| s.rows.len()).sum();
         let ctrl_held = ctx.input(|i| i.modifiers.ctrl);
+        let shift_held = ctx.input(|i| i.modifiers.shift);
+        let new_window_mod = ctrl_held || shift_held;
 
         if total_rows > 0 {
             self.selected = self.selected.min(total_rows - 1);
@@ -1420,7 +1548,7 @@ impl KestrelApp {
                     .nth(self.selected)
                     .cloned()
                 {
-                    self.activate_row(ctx, &target, ctrl_held);
+                    self.activate_row(ctx, &target, new_window_mod);
                     return;
                 }
             }
@@ -1433,10 +1561,7 @@ impl KestrelApp {
             0.0
         };
         let footer_h = if total_rows > 0 { 28.0 } else { 0.0 };
-        self.resize_spotlight(
-            ctx,
-            SEARCH_H + 10.0 + extra_card_h + list_h + footer_h,
-        );
+        self.resize_spotlight(ctx, SEARCH_H + 10.0 + extra_card_h + list_h + footer_h);
 
         if total_rows == 0 && extra_card_h == 0.0 {
             ui.add_space(6.0);
@@ -1446,7 +1571,7 @@ impl KestrelApp {
 
         if total_rows > 0 {
             let max_h = 7.0 * ROW_H + sections.len() as f32 * SECTION_H;
-            let mut clicked: Option<(usize, ResultRow)> = None;
+            let mut clicked: Option<(usize, ResultRow, bool)> = None;
             egui::ScrollArea::vertical()
                 .max_height(max_h)
                 .auto_shrink([false, true])
@@ -1467,16 +1592,19 @@ impl KestrelApp {
                                 accent,
                             );
                             if response.clicked() {
-                                clicked = Some((flat, row.clone()));
+                                clicked = Some((flat, row.clone(), new_window_mod));
+                            } else if response.secondary_clicked() || response.middle_clicked() {
+                                // Right-click / middle-click opens a new window.
+                                clicked = Some((flat, row.clone(), true));
                             }
                             flat += 1;
                         }
                     }
                 });
 
-            if let Some((idx, row)) = clicked {
+            if let Some((idx, row, force_new_window)) = clicked {
                 self.selected = idx;
-                self.activate_row(ctx, &row, ctrl_held);
+                self.activate_row(ctx, &row, force_new_window);
                 return;
             }
 
@@ -1484,9 +1612,11 @@ impl KestrelApp {
             ui.horizontal(|ui| {
                 ui.add_space(ICON_SZ + ICON_GAP + 4.0);
                 ui.label(
-                    RichText::new("Enter Open · Ctrl+Enter New Window · Esc Close")
-                        .weak()
-                        .size(10.5),
+                    RichText::new(
+                        "Enter Open · Ctrl/Shift+Enter or Ctrl+Click New Window · Esc Close",
+                    )
+                    .weak()
+                    .size(10.5),
                 );
             });
         }
@@ -1577,7 +1707,12 @@ impl KestrelApp {
                     } else {
                         app.generic_name.clone()
                     },
-                    app.name.chars().next().unwrap_or('K').to_uppercase().to_string(),
+                    app.name
+                        .chars()
+                        .next()
+                        .unwrap_or('K')
+                        .to_uppercase()
+                        .to_string(),
                     color,
                     texture,
                     FontId::proportional(13.0),
@@ -1596,9 +1731,17 @@ impl KestrelApp {
             }
             ResultRow::File(f) => {
                 let (tag, color, font) = if f.is_dir {
-                    ("▸".to_string(), Color32::from_rgb(245, 158, 11), FontId::proportional(16.0))
+                    (
+                        "▸".to_string(),
+                        Color32::from_rgb(245, 158, 11),
+                        FontId::proportional(16.0),
+                    )
                 } else {
-                    ("▤".to_string(), Color32::from_rgb(56, 189, 248), FontId::proportional(14.0))
+                    (
+                        "▤".to_string(),
+                        Color32::from_rgb(56, 189, 248),
+                        FontId::proportional(14.0),
+                    )
                 };
                 let sub = if f.is_dir {
                     f.path.clone()
@@ -1639,6 +1782,16 @@ impl KestrelApp {
                     FontId::proportional(13.0),
                 )
             }
+            ResultRow::Web {
+                title, subtitle, ..
+            } => (
+                title.clone(),
+                subtitle.clone(),
+                "WEB".to_string(),
+                Color32::from_rgb(234, 88, 12),
+                None,
+                FontId::proportional(11.0),
+            ),
             ResultRow::Clip(c) => (
                 c.content.clone(),
                 format!("Clipboard · {}", c.kind),
@@ -1720,11 +1873,8 @@ impl KestrelApp {
         ui.add_space(8.0);
 
         let q = self.clipboard_filter.trim().to_lowercase();
-        let snapshot: Vec<ClipboardEntry> = self
-            .clipboard
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let snapshot: Vec<ClipboardEntry> =
+            self.clipboard.lock().map(|g| g.clone()).unwrap_or_default();
 
         egui::ScrollArea::vertical()
             .max_height(430.0)
@@ -2043,6 +2193,9 @@ impl KestrelApp {
                             {
                                 self.settings.desktop_environment = de.to_string();
                                 save_settings(&self.settings);
+                                if de == "GNOME" {
+                                    self.gnome_helper = gnome::status();
+                                }
                                 let sync_msg = sync_desktop_shortcuts(&self.settings);
                                 if let Some(m) = sync_msg {
                                     self.toast = Some(m);
@@ -2051,10 +2204,44 @@ impl KestrelApp {
                         }
                     });
 
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.settings.web_search, "Web search result")
+                            .changed()
+                        {
+                            save_settings(&self.settings);
+                        }
+                        ui.add_space(10.0);
+                        ui.label("Search URL:");
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.web_search_url)
+                                .desired_width(330.0),
+                        );
+                        let apply = ui.button("Apply").clicked();
+                        if response.lost_focus() || apply {
+                            save_settings(&self.settings);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Shown as the last result. Use %s for the query, e.g. https://www.google.com/search?q=%s",
+                        )
+                        .weak()
+                        .size(10.5),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Quick Keys").strong().size(12.5));
+                    });
+
                     if !self.settings.quick_keys.is_empty() {
                         ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(4.0);
                         let mut remove_idx = None;
                         for (idx, qk) in self.settings.quick_keys.iter().enumerate() {
                             ui.horizontal(|ui| {
@@ -2081,6 +2268,68 @@ impl KestrelApp {
                         }
                     }
                 });
+
+                if self.settings.desktop_environment == "GNOME" {
+                    ui.add_space(10.0);
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(gnome::helper_name()).strong().size(14.5),
+                            );
+                            let color = match self.gnome_helper {
+                                HelperStatus::InstalledEnabled => {
+                                    Color32::from_rgb(16, 185, 129)
+                                }
+                                HelperStatus::InstalledDisabled
+                                | HelperStatus::InstalledPending => {
+                                    Color32::from_rgb(245, 158, 11)
+                                }
+                                _ => Color32::from_rgb(148, 163, 184),
+                            };
+                            ui.label(
+                                RichText::new(self.gnome_helper.label())
+                                    .color(color)
+                                    .size(11.5),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Install / Repair").clicked() {
+                                        let (status, wrote) = gnome::ensure_helper();
+                                        self.gnome_helper = status;
+                                        self.toast = Some(if wrote {
+                                            "GNOME focus helper installed — log out and back in once".into()
+                                        } else if status.is_enabled() {
+                                            "GNOME focus helper is ready".into()
+                                        } else {
+                                            "GNOME focus helper installed — log out and back in once".into()
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Required on GNOME Wayland so Enter can focus an already-open app instead of launching a duplicate. After installing, log out and back in once.",
+                            )
+                            .weak()
+                            .size(10.5),
+                        );
+                        if ui
+                            .checkbox(
+                                &mut self.settings.gnome_helper,
+                                "Install / enable automatically on startup",
+                            )
+                            .changed()
+                        {
+                            save_settings(&self.settings);
+                            if self.settings.gnome_helper {
+                                let (status, _) = gnome::ensure_helper();
+                                self.gnome_helper = status;
+                            }
+                        }
+                    });
+                }
             });
     }
 }

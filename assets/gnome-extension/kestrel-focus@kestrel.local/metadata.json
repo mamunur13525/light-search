@@ -1,0 +1,7 @@
+{
+  "uuid": "kestrel-focus@kestrel.local",
+  "name": "Kestrel Focus Helper",
+  "description": "Lets Kestrel focus an existing application window on GNOME instead of opening a duplicate one.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "version": 1
+}

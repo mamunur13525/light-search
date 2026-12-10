@@ -7,7 +7,7 @@
 /AppDir/usr/bin/kestrel
 vendor/**/.cargo-ok
 vendor/**/.cargo_vcs_info.json
-
+gnome-spotlight-main
 # Local editor and operating-system files
 .idea/
 .vscode/

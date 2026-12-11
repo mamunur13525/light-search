@@ -161,6 +161,11 @@ impl IconStore {
 
 fn build_icon_index() -> HashMap<String, (u32, PathBuf)> {
     let mut index: HashMap<String, (u32, PathBuf)> = HashMap::new();
+    // The freedesktop icon theme layout only exists on Linux. Other platforms
+    // fall back to the colored letter badges in the UI.
+    if !cfg!(target_os = "linux") {
+        return index;
+    }
     let roots = icon_roots();
     let root_count = roots.len() as u32;
     for (root_index, root) in roots.into_iter().enumerate() {

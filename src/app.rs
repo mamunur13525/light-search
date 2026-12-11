@@ -1,12 +1,11 @@
 use crate::clipboard::{self, ClipboardEntry, SharedClipboard};
 use crate::emoji::{search_emojis, EmojiEntry};
-use crate::gnome::{self, HelperStatus};
 use crate::icons::IconStore;
 use crate::lookups::{self, LookupResult};
 use crate::math::{evaluate_math, parse_unit_conversion};
 use crate::scanner::{
     filter_apps, filter_files, focus_or_launch_app, index_home_files, load_all_apps, open_path_xdg,
-    spawn_detached, system_actions, system_settings, IndexedFile, LinuxApp,
+    open_url, spawn_detached, system_actions, system_settings, IndexedFile, LinuxApp,
 };
 use crate::settings::{
     is_wayland_session, load_settings, parse_hotkey_string, save_settings, sync_desktop_shortcuts,
@@ -73,8 +72,8 @@ fn url_from_query(query: &str) -> Option<String> {
     if query.starts_with("localhost") || query.starts_with("127.") {
         return Some(format!("http://{}", query));
     }
-    if let Some(rest) = query.strip_prefix("www.") {
-        return Some(format!("https://{}", rest));
+    if query.starts_with("www.") {
+        return Some(format!("https://{}", query));
     }
 
     let host = query.split('/').next().unwrap_or("");
@@ -236,6 +235,7 @@ pub struct KestrelApp {
     positioned_once: bool,
     focus_search: bool,
     focus_attempts: u32,
+    x11_activate_attempts: u32,
     allow_exit: bool,
     last_spotlight_height: f32,
     blur_applied: bool,
@@ -257,7 +257,6 @@ pub struct KestrelApp {
     active_lookup: Option<LookupResult>,
     toast: Option<String>,
     clipboard_filter: String,
-    gnome_helper: HelperStatus,
 }
 
 impl KestrelApp {
@@ -296,11 +295,7 @@ impl KestrelApp {
         };
         let (lookup_tx, lookup_rx) = mpsc::channel();
 
-        let hotkey_manager = if !spotlight_only
-            && !utility_window
-            && std::env::var_os("DISPLAY").is_some()
-            && !is_wayland_session()
-        {
+        let hotkey_manager = if !spotlight_only && !utility_window && hotkeys_supported() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 GlobalHotKeyManager::new().ok()
             }))
@@ -346,17 +341,6 @@ impl KestrelApp {
             });
         }
 
-        // On GNOME, install the tiny companion Shell extension that lets us
-        // focus an already-open window.  It becomes live on the next login.
-        let (gnome_helper, gnome_helper_installed) =
-            if settings.desktop_environment == "GNOME" && settings.gnome_helper {
-                gnome::ensure_helper()
-            } else if settings.desktop_environment == "GNOME" {
-                (gnome::status(), false)
-            } else {
-                (HelperStatus::Unsupported, false)
-            };
-
         let mut app = Self {
             view: initial_view,
             actions_only,
@@ -368,6 +352,7 @@ impl KestrelApp {
             positioned_once: false,
             focus_search: spotlight_only,
             focus_attempts: 0,
+            x11_activate_attempts: 0,
             allow_exit: false,
             last_spotlight_height: 84.0,
             blur_applied: false,
@@ -393,13 +378,7 @@ impl KestrelApp {
             active_lookup: None,
             toast: None,
             clipboard_filter: String::new(),
-            gnome_helper,
         };
-        if gnome_helper_installed {
-            app.toast = Some(
-                "GNOME focus helper installed — log out and back in once to activate it".into(),
-            );
-        }
         app.apply_theme(&cc.egui_ctx);
         app.reregister_hotkeys();
         crate::log_msg(&format!(
@@ -492,6 +471,7 @@ impl KestrelApp {
                 "show" => {
                     self.focus_search = true;
                     self.focus_attempts = 0;
+                    self.x11_activate_attempts = 0;
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                     ctx.request_repaint();
                 }
@@ -529,7 +509,7 @@ impl KestrelApp {
         let clean = self
             .query
             .trim()
-            .trim_start_matches(['>', '@', '/'])
+            .trim_start_matches(['>', '@', '/', '?'])
             .trim()
             .to_string();
         if clean == self.last_lookup_query {
@@ -859,7 +839,7 @@ impl KestrelApp {
                 }
             }
             ResultRow::Web { url, .. } => {
-                open_path_xdg(url);
+                open_url(url);
                 self.toast = Some("Opened in your browser".into());
                 self.dismiss_spotlight(ctx);
             }
@@ -903,6 +883,19 @@ impl KestrelApp {
         self.reregister_hotkeys();
         let sync_msg = sync_desktop_shortcuts(&self.settings);
         self.toast = Some(sync_msg.unwrap_or_else(|| format!("Shortcut updated: {}", combo)));
+    }
+}
+
+fn hotkeys_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // On Wayland, X11-style global grabs are unreliable; shortcuts are
+        // registered through the desktop environment instead.
+        std::env::var_os("DISPLAY").is_some() && !is_wayland_session()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
     }
 }
 
@@ -1019,8 +1012,30 @@ impl eframe::App for KestrelApp {
         // mapped yet on the first frame, in which case winit silently skips the
         // activation request, so retry briefly until the window reports focus.
         if self.spotlight_only && self.focus_search {
+            // GNOME/Wayland may ignore winit's activation request. Ask the
+            // XWayland window manager directly for focus as well; this is the
+            // same mechanism used to focus other X11 applications. Keep
+            // retrying for a few seconds because the first requests usually
+            // arrive before the window is mapped.
+            #[cfg(target_os = "linux")]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(handle) = frame.window_handle() {
+                    let xid = match handle.as_raw() {
+                        RawWindowHandle::Xlib(h) => Some(h.window as u64),
+                        RawWindowHandle::Xcb(h) => Some(h.window.get() as u64),
+                        _ => None,
+                    };
+                    if let Some(xid) = xid {
+                        if self.x11_activate_attempts % 3 == 0 {
+                            crate::request_x11_activation(xid);
+                        }
+                        self.x11_activate_attempts = self.x11_activate_attempts.wrapping_add(1);
+                    }
+                }
+            }
             ctx.send_viewport_cmd(ViewportCommand::Focus);
-            if ctx.input(|i| i.viewport().focused == Some(true)) || self.focus_attempts >= 40 {
+            if self.focus_attempts >= 100 {
                 self.focus_search = false;
             } else {
                 self.focus_attempts += 1;
@@ -1074,8 +1089,9 @@ impl eframe::App for KestrelApp {
             ctx.request_repaint();
         }
 
-        // Window close button behavior. `close_to_tray` is now opt-in; by
-        // default closing the Settings window really quits Kestrel.
+        // Window close button behavior. On Linux `close_to_tray` is opt-in and
+        // closing the Settings window really quits Kestrel. macOS and Windows
+        // default to staying resident so the global shortcuts keep working.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
             if self.spotlight_only {
                 self.allow_exit = true;
@@ -1089,7 +1105,7 @@ impl eframe::App for KestrelApp {
                 crate::log_msg("Main window close requested: exiting Kestrel");
                 if !self.utility_window {
                     crate::close_spotlight_window();
-                    let _ = std::fs::remove_file("/tmp/kestrel-spotlight.sock");
+                    crate::ipc::cleanup(crate::SOCKET_PATH);
                 }
             }
         }
@@ -1272,7 +1288,7 @@ impl KestrelApp {
                     .hint_text(if self.actions_only {
                         "Search actions & quick keys…"
                     } else {
-                        "Search apps, settings, emoji…"
+                        "Search apps, settings, emoji… (? for web)"
                     })
                     .font(FontId::proportional(19.0))
                     .desired_width((ui.available_width() - 10.0).max(60.0))
@@ -1314,7 +1330,7 @@ impl KestrelApp {
         ui.painter().rect_filled(sep_rect, 0.0, card_border);
         ui.add_space(7.0);
 
-        let clean = self.query.trim().trim_start_matches(['>', '@', '/']).trim();
+        let clean = self.query.trim().trim_start_matches(['>', '@', '/', '?']).trim();
         let mut extra_card_h = 0.0_f32;
 
         // ---- instant answers ---------------------------------------------
@@ -1542,6 +1558,17 @@ impl KestrelApp {
                 self.selected = (self.selected + total_rows - 1) % total_rows;
             }
             if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                if ctx.input(|i| i.modifiers.alt) {
+                    let q = self
+                        .query
+                        .trim()
+                        .trim_start_matches(['>', '@', '/', '?'])
+                        .trim();
+                    if let Some(target) = self.web_row(q, true) {
+                        self.activate_row(ctx, &target, false);
+                        return;
+                    }
+                }
                 if let Some(target) = sections
                     .iter()
                     .flat_map(|s| s.rows.iter())
@@ -1613,7 +1640,7 @@ impl KestrelApp {
                 ui.add_space(ICON_SZ + ICON_GAP + 4.0);
                 ui.label(
                     RichText::new(
-                        "Enter Open · Ctrl/Shift+Enter or Ctrl+Click New Window · Esc Close",
+                        "Enter Open · Ctrl/Shift+Enter New Window · Alt+Enter Web · Esc Close",
                     )
                     .weak()
                     .size(10.5),
@@ -1941,7 +1968,7 @@ impl KestrelApp {
                 if ui.add(quit_btn).clicked() {
                     self.allow_exit = true;
                     crate::close_spotlight_window();
-                    let _ = std::fs::remove_file("/tmp/kestrel-spotlight.sock");
+                    crate::ipc::cleanup(crate::SOCKET_PATH);
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
 
@@ -1971,12 +1998,27 @@ impl KestrelApp {
             .show(ui, |ui| {
                 // 1. Window & Tray Behavior
                 ui.group(|ui| {
-                    ui.label(RichText::new("Window & Tray").strong().size(14.5));
+                    ui.label(
+                        RichText::new(if cfg!(target_os = "linux") {
+                            "Window & Tray"
+                        } else {
+                            "Window & Background"
+                        })
+                        .strong()
+                        .size(14.5),
+                    );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("When closing window:");
                         if ui
-                            .selectable_label(self.settings.close_to_tray, "Keep Tray Icon Active")
+                            .selectable_label(
+                                self.settings.close_to_tray,
+                                if cfg!(target_os = "linux") {
+                                    "Keep Tray Icon Active"
+                                } else {
+                                    "Keep Running in Background"
+                                },
+                            )
                             .clicked()
                         {
                             self.settings.close_to_tray = true;
@@ -2184,21 +2226,20 @@ impl KestrelApp {
                         {
                             save_settings(&self.settings);
                         }
-                        ui.add_space(12.0);
-                        ui.label("Desktop:");
-                        for de in ["KDE", "GNOME", "Hyprland", "XFCE"] {
-                            if ui
-                                .selectable_label(self.settings.desktop_environment == de, de)
-                                .clicked()
-                            {
-                                self.settings.desktop_environment = de.to_string();
-                                save_settings(&self.settings);
-                                if de == "GNOME" {
-                                    self.gnome_helper = gnome::status();
-                                }
-                                let sync_msg = sync_desktop_shortcuts(&self.settings);
-                                if let Some(m) = sync_msg {
-                                    self.toast = Some(m);
+                        if cfg!(target_os = "linux") {
+                            ui.add_space(12.0);
+                            ui.label("Desktop:");
+                            for de in ["KDE", "GNOME", "Hyprland", "XFCE"] {
+                                if ui
+                                    .selectable_label(self.settings.desktop_environment == de, de)
+                                    .clicked()
+                                {
+                                    self.settings.desktop_environment = de.to_string();
+                                    save_settings(&self.settings);
+                                    let sync_msg = sync_desktop_shortcuts(&self.settings);
+                                    if let Some(m) = sync_msg {
+                                        self.toast = Some(m);
+                                    }
                                 }
                             }
                         }
@@ -2269,67 +2310,35 @@ impl KestrelApp {
                     }
                 });
 
-                if self.settings.desktop_environment == "GNOME" {
-                    ui.add_space(10.0);
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(gnome::helper_name()).strong().size(14.5),
-                            );
-                            let color = match self.gnome_helper {
-                                HelperStatus::InstalledEnabled => {
-                                    Color32::from_rgb(16, 185, 129)
-                                }
-                                HelperStatus::InstalledDisabled
-                                | HelperStatus::InstalledPending => {
-                                    Color32::from_rgb(245, 158, 11)
-                                }
-                                _ => Color32::from_rgb(148, 163, 184),
-                            };
-                            ui.label(
-                                RichText::new(self.gnome_helper.label())
-                                    .color(color)
-                                    .size(11.5),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Install / Repair").clicked() {
-                                        let (status, wrote) = gnome::ensure_helper();
-                                        self.gnome_helper = status;
-                                        self.toast = Some(if wrote {
-                                            "GNOME focus helper installed — log out and back in once".into()
-                                        } else if status.is_enabled() {
-                                            "GNOME focus helper is ready".into()
-                                        } else {
-                                            "GNOME focus helper installed — log out and back in once".into()
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                        ui.label(
-                            RichText::new(
-                                "Required on GNOME Wayland so Enter can focus an already-open app instead of launching a duplicate. After installing, log out and back in once.",
-                            )
-                            .weak()
-                            .size(10.5),
-                        );
-                        if ui
-                            .checkbox(
-                                &mut self.settings.gnome_helper,
-                                "Install / enable automatically on startup",
-                            )
-                            .changed()
-                        {
-                            save_settings(&self.settings);
-                            if self.settings.gnome_helper {
-                                let (status, _) = gnome::ensure_helper();
-                                self.gnome_helper = status;
-                            }
-                        }
-                    });
-                }
+
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encodes_search_terms() {
+        assert_eq!(percent_encode("a b&c"), "a%20b%26c");
+    }
+
+    #[test]
+    fn recognises_urls() {
+        assert_eq!(
+            url_from_query("https://example.com/a?b=1").as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert_eq!(
+            url_from_query("www.example.com").as_deref(),
+            Some("https://www.example.com")
+        );
+        assert_eq!(
+            url_from_query("example.com/path").as_deref(),
+            Some("https://example.com/path")
+        );
+        assert_eq!(url_from_query("hello world").as_deref(), None);
+        assert_eq!(url_from_query("kestrel").as_deref(), None);
     }
 }

@@ -1,31 +1,46 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod app;
 mod clipboard;
 mod emoji;
-mod gnome;
 mod icons;
+mod ipc;
 mod lookups;
 mod math;
 mod scanner;
 mod settings;
+#[cfg(target_os = "linux")]
 mod tray;
 
 use eframe::egui;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const SOCKET_PATH: &str = "/tmp/kestrel-spotlight.sock";
-const SPOTLIGHT_SOCKET_PATH: &str = "/tmp/kestrel-spotlight-window.sock";
+#[cfg(unix)]
+pub(crate) const SOCKET_PATH: &str = "/tmp/kestrel-spotlight.sock";
+#[cfg(windows)]
+pub(crate) const SOCKET_PATH: &str = "kestrel-main";
+
+#[cfg(unix)]
+pub(crate) const SPOTLIGHT_SOCKET_PATH: &str = "/tmp/kestrel-spotlight-window.sock";
+#[cfg(windows)]
+pub(crate) const SPOTLIGHT_SOCKET_PATH: &str = "kestrel-spotlight-window";
+
+#[cfg(unix)]
 const SPOTLIGHT_LOCK_PATH: &str = "/tmp/kestrel-spotlight.lock";
-const LOG_PATH: &str = "/tmp/kestrel.log";
+#[cfg(windows)]
+const SPOTLIGHT_LOCK_PATH: &str = "kestrel-spotlight-lock";
+
+fn log_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("kestrel.log")
+}
 
 pub fn log_msg(msg: &str) {
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(LOG_PATH) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path()) {
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let _ = writeln!(f, "[{}] {}", ts, msg);
     }
@@ -84,7 +99,7 @@ pub fn close_spotlight_window() {
 }
 
 fn send_ipc_to(path: &str, cmd: &str) -> bool {
-    if let Ok(mut stream) = UnixStream::connect(path) {
+    if let Ok(mut stream) = ipc::connect(path) {
         if stream.write_all(cmd.as_bytes()).is_ok() {
             return true;
         }
@@ -101,22 +116,21 @@ fn spawn_ipc_listener(
     tx: mpsc::Sender<String>,
     ctx_holder: Arc<Mutex<Option<egui::Context>>>,
 ) {
-    let _ = std::fs::remove_file(path);
-    match UnixListener::bind(path) {
+    match ipc::bind(path) {
         Ok(listener) => {
-            log_msg(&format!("Bound Unix IPC socket {}", path));
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let mut s = stream;
-                    let mut buf = String::new();
-                    if s.read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
-                        let cmd = buf.trim().to_string();
-                        log_msg(&format!("IPC received command: {}", cmd));
-                        let _ = tx.send(cmd);
-                        if let Ok(guard) = ctx_holder.lock() {
-                            if let Some(ctx) = guard.as_ref() {
-                                ctx.request_repaint();
-                            }
+            log_msg(&format!("Bound IPC socket {}", path));
+            std::thread::spawn(move || loop {
+                let Ok(mut stream) = listener.accept() else {
+                    break;
+                };
+                let mut buf = String::new();
+                if stream.read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
+                    let cmd = buf.trim().to_string();
+                    log_msg(&format!("IPC received command: {}", cmd));
+                    let _ = tx.send(cmd);
+                    if let Ok(guard) = ctx_holder.lock() {
+                        if let Some(ctx) = guard.as_ref() {
+                            ctx.request_repaint();
                         }
                     }
                 }
@@ -129,20 +143,9 @@ fn spawn_ipc_listener(
 }
 
 /// Try to become the one and only Spotlight process. The lock is released
-/// automatically when the returned file is dropped (i.e. when the process exits).
-fn acquire_spotlight_lock() -> Option<std::fs::File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(SPOTLIGHT_LOCK_PATH)
-        .ok()?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Some(file)
-    } else {
-        None
-    }
+/// automatically when the returned handle is dropped (process exit).
+fn acquire_spotlight_lock() -> Option<ipc::SingleInstance> {
+    ipc::acquire_single_instance(SPOTLIGHT_LOCK_PATH)
 }
 
 /// Tell the X11 window manager that a new application window is starting.
@@ -152,7 +155,7 @@ fn acquire_spotlight_lock() -> Option<std::fs::File> {
 /// compositor uses the sequence to treat the window as user-activated, which is
 /// what lets the Spotlight keep keyboard focus on GNOME/Wayland.
 #[cfg(target_os = "linux")]
-fn begin_startup_notification(id: &str, name: &str) {
+pub(crate) fn begin_startup_notification(id: &str, name: &str) {
     use x11_dl::xlib;
 
     unsafe {
@@ -214,7 +217,7 @@ fn begin_startup_notification(id: &str, name: &str) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn begin_startup_notification(_id: &str, _name: &str) {}
+pub(crate) fn begin_startup_notification(_id: &str, _name: &str) {}
 
 /// Ask the compositor to blur whatever is behind the window.
 ///
@@ -256,12 +259,87 @@ pub fn enable_blur_behind(xid: u64) {
     }
 }
 
+/// Ask the X11/XWayland window manager to activate one of our own windows.
+/// Used for the Spotlight, whose activation request the compositor may ignore.
+#[cfg(target_os = "linux")]
+pub(crate) fn request_x11_activation(xid: u64) {
+    use x11_dl::xlib;
+
+    unsafe {
+        let xlib = match xlib::Xlib::open() {
+            Ok(xlib) => xlib,
+            Err(_) => return,
+        };
+        let display = (xlib.XOpenDisplay)(std::ptr::null());
+        if display.is_null() {
+            return;
+        }
+        let root = (xlib.XDefaultRootWindow)(display);
+        let atom = (xlib.XInternAtom)(
+            display,
+            b"_NET_ACTIVE_WINDOW\0".as_ptr() as *const _,
+            xlib::False,
+        );
+        if atom == 0 {
+            (xlib.XCloseDisplay)(display);
+            return;
+        }
+
+        let mut event: xlib::XEvent = std::mem::zeroed();
+        {
+            let client = &mut event.client_message;
+            client.type_ = xlib::ClientMessage;
+            client.send_event = xlib::True;
+            client.display = display;
+            client.window = xid as xlib::Window;
+            client.message_type = atom;
+            client.format = 32;
+            // 2 = pager/app-initiated activation, timestamp 0 = now.
+            client.data.set_long(0, 2);
+            client.data.set_long(1, 0);
+        }
+        (xlib.XSendEvent)(
+            display,
+            root,
+            xlib::False,
+            xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
+            &mut event,
+        );
+        // Focus-stealing prevention can still leave the keyboard on the shell
+        // while our window is mapped. This is our own window, so setting the
+        // X input focus directly is safe and makes typing work immediately.
+        (xlib.XSetInputFocus)(
+            display,
+            xid as xlib::Window,
+            xlib::RevertToParent,
+            xlib::CurrentTime,
+        );
+        (xlib.XFlush)(display);
+        (xlib.XCloseDisplay)(display);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) fn request_x11_activation(_xid: u64) {}
+
+fn parent_pid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::getppid() as u32 }
+    }
+    #[cfg(windows)]
+    {
+        0
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     log_msg(&format!(
         "Launching kestrel (pid={}, ppid={}, args={:?}, DISPLAY={:?}, WAYLAND_DISPLAY={:?})",
         std::process::id(),
-        std::os::unix::process::parent_id(),
+        parent_pid(),
         args,
         std::env::var("DISPLAY").ok(),
         std::env::var("WAYLAND_DISPLAY").ok()
@@ -271,6 +349,7 @@ fn main() -> eframe::Result<()> {
     // 0.30+, so remove the Wayland display to select the X11 backend. X11 lets
     // us center the Spotlight and keep it always-on-top; global keybindings are
     // still registered through the real desktop environment (GNOME/KDE/Hyprland).
+    #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
         std::env::remove_var("WAYLAND_DISPLAY");
         log_msg("Using XWayland (X11) for window positioning");
@@ -299,17 +378,15 @@ fn main() -> eframe::Result<()> {
         if send_ipc_command("tray") {
             return Ok(());
         }
-        let tray_settings = settings::load_settings();
-        if tray_settings.desktop_environment == "GNOME" && tray_settings.gnome_helper {
-            let _ = gnome::ensure_helper();
-        }
-        let _ = std::fs::remove_file(SOCKET_PATH);
-        let listener =
-            UnixListener::bind(SOCKET_PATH).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+        let _ = ipc::cleanup(SOCKET_PATH);
+        let listener = ipc::bind(SOCKET_PATH).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+        #[cfg(target_os = "linux")]
         tray::spawn_light_tray();
         log_msg("Started lightweight tray host (no Egui window)");
-        for stream in listener.incoming().flatten() {
-            let mut stream = stream;
+        loop {
+            let Ok(mut stream) = listener.accept() else {
+                break;
+            };
             let mut buf = String::new();
             if stream.read_to_string(&mut buf).is_err() {
                 continue;
@@ -323,7 +400,7 @@ fn main() -> eframe::Result<()> {
                 _ => {}
             }
         }
-        let _ = std::fs::remove_file(SOCKET_PATH);
+        ipc::cleanup(SOCKET_PATH);
         return Ok(());
     }
 
@@ -332,7 +409,7 @@ fn main() -> eframe::Result<()> {
 
     // Held for the lifetime of a Spotlight process so two shortcut presses in
     // quick succession can never open two search windows.
-    let mut _spotlight_lock: Option<std::fs::File> = None;
+    let mut _spotlight_lock: Option<ipc::SingleInstance> = None;
 
     if spotlight_only {
         // If a Spotlight is already open, ask it to close and exit. This makes
@@ -372,7 +449,10 @@ fn main() -> eframe::Result<()> {
     let ctx_holder: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
     if !spotlight_only && !utility_window {
-        // Spawn Linux system tray icon (StatusNotifierItem via ksni)
+        // System tray: Linux StatusNotifierItem via ksni. macOS and Windows
+        // currently run window-only (the Settings window stays reachable from
+        // the app menu / taskbar and the global shortcut).
+        #[cfg(target_os = "linux")]
         tray::spawn_tray(ipc_tx.clone(), ctx_holder.clone());
     }
 
@@ -451,7 +531,7 @@ fn main() -> eframe::Result<()> {
     );
 
     if spotlight_only {
-        let _ = std::fs::remove_file(SPOTLIGHT_SOCKET_PATH);
+        let _ = ipc::cleanup(SPOTLIGHT_SOCKET_PATH);
     }
 
     if let Err(ref e) = res {

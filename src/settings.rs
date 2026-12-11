@@ -51,9 +51,6 @@ pub struct KestrelSettings {
     /// Search URL template; `%s` is replaced with the escaped query.
     #[serde(default = "default_web_search_url")]
     pub web_search_url: String,
-    /// Install/enable the tiny GNOME Shell window-focus helper automatically.
-    #[serde(default = "default_true")]
-    pub gnome_helper: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     pub dark_mode: bool,
@@ -62,38 +59,74 @@ pub struct KestrelSettings {
     pub settings_version: u32,
 }
 
+fn default_shortcuts() -> ShortcutBindings {
+    #[cfg(target_os = "macos")]
+    {
+        ShortcutBindings {
+            // Command+Space is reserved by macOS Spotlight, so use a nearby
+            // combination that is free by default.
+            spotlight: "Ctrl+Alt+Space".to_string(),
+            clipboard: "Super+Shift+V".to_string(),
+            actions: "Super+Shift+A".to_string(),
+            settings: "Super+Comma".to_string(),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ShortcutBindings {
+            spotlight: "Ctrl+Alt+Space".to_string(),
+            clipboard: "Ctrl+Shift+V".to_string(),
+            actions: "Ctrl+Shift+A".to_string(),
+            settings: "Ctrl+Comma".to_string(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ShortcutBindings {
+            spotlight: "Ctrl+Super+Space".to_string(),
+            clipboard: "Ctrl+Shift+V".to_string(),
+            actions: "Ctrl+Shift+A".to_string(),
+            settings: "Ctrl+Comma".to_string(),
+        }
+    }
+}
+
+fn default_quick_keys() -> Vec<QuickKey> {
+    #[cfg(target_os = "macos")]
+    let keys = [
+        ("qk-term", "term", "Launch Terminal", "open -a Terminal", Some("Ctrl+Alt+T")),
+        ("qk-files", "files", "Open Home Folder", "open ~", None),
+        ("qk-top", "top", "Activity Monitor", "open -a \"Activity Monitor\"", None),
+    ];
+    #[cfg(target_os = "windows")]
+    let keys = [
+        ("qk-term", "term", "Launch Terminal", "cmd /C start \"\" cmd", Some("Ctrl+Alt+T")),
+        ("qk-files", "files", "Open Home Folder", "explorer.exe %USERPROFILE%", None),
+        ("qk-top", "top", "Task Manager", "taskmgr", None),
+    ];
+    #[cfg(target_os = "linux")]
+    let keys = [
+        ("qk-term", "term", "Launch Terminal", "alacritty", Some("Ctrl+Alt+T")),
+        ("qk-files", "files", "Open Home Directory", "xdg-open ~", None),
+        ("qk-top", "top", "System Monitor", "gnome-system-monitor", None),
+    ];
+
+    keys.into_iter()
+        .map(|(id, trigger, label, command, shortcut)| QuickKey {
+            id: id.into(),
+            trigger: trigger.into(),
+            label: label.into(),
+            command: command.into(),
+            shortcut: shortcut.map(str::to_string),
+        })
+        .collect()
+}
+
 impl Default for KestrelSettings {
     fn default() -> Self {
         Self {
-            shortcuts: ShortcutBindings {
-                spotlight: "Ctrl+Super+Space".to_string(),
-                clipboard: "Ctrl+Shift+V".to_string(),
-                actions: "Ctrl+Shift+A".to_string(),
-                settings: "Ctrl+Comma".to_string(),
-            },
-            quick_keys: vec![
-                QuickKey {
-                    id: "qk-term".into(),
-                    trigger: "term".into(),
-                    label: "Launch Terminal".into(),
-                    command: "alacritty".into(),
-                    shortcut: Some("Ctrl+Alt+T".into()),
-                },
-                QuickKey {
-                    id: "qk-files".into(),
-                    trigger: "files".into(),
-                    label: "Open Home Directory".into(),
-                    command: "xdg-open ~".into(),
-                    shortcut: None,
-                },
-                QuickKey {
-                    id: "qk-top".into(),
-                    trigger: "top".into(),
-                    label: "System Monitor".into(),
-                    command: "gnome-system-monitor".into(),
-                    shortcut: None,
-                },
-            ],
+            shortcuts: default_shortcuts(),
+            quick_keys: default_quick_keys(),
             desktop_environment: detect_desktop_environment(),
             temperature_unit: "C".to_string(),
             default_currency: "USD".to_string(),
@@ -102,10 +135,10 @@ impl Default for KestrelSettings {
             index_emojis: true,
             web_search: true,
             web_search_url: default_web_search_url(),
-            gnome_helper: true,
-            // The window close button should really close Kestrel by default.
-            // Users who want a tray-resident app can opt in from Settings.
-            close_to_tray: false,
+            // The window close button should really close Kestrel by default on
+            // Linux, where a tray icon keeps it reachable. macOS and Windows
+            // have no tray here, so stay resident to keep global hotkeys alive.
+            close_to_tray: !cfg!(target_os = "linux"),
             dark_mode: true,
             settings_version: SETTINGS_VERSION,
         }
@@ -120,6 +153,12 @@ fn settings_file_path() -> PathBuf {
 }
 
 pub fn detect_desktop_environment() -> String {
+    if cfg!(target_os = "macos") {
+        return "macOS".to_string();
+    }
+    if cfg!(target_os = "windows") {
+        return "Windows".to_string();
+    }
     let de = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .to_uppercase();
@@ -170,6 +209,9 @@ pub fn save_settings(settings: &KestrelSettings) {
 /// On Wayland, X11 `XGrabKey`-style global hotkeys are unreliable, so Kestrel
 /// registers its shortcuts through the desktop environment instead.
 pub fn is_wayland_session() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
     std::env::var("XDG_SESSION_TYPE")
         .map(|v| v.eq_ignore_ascii_case("wayland"))
         .unwrap_or(false)
@@ -181,15 +223,18 @@ pub fn exe_path_string() -> String {
     // temporary squashfs mount (/tmp/.mount_xxx/usr/bin/kestrel), which
     // disappears as soon as the app exits. $APPIMAGE is the stable path that
     // desktop shortcuts must use.
-    if let Ok(appimage) = std::env::var("APPIMAGE") {
-        if !appimage.trim().is_empty() && std::path::Path::new(&appimage).exists() {
-            return appimage;
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(appimage) = std::env::var("APPIMAGE") {
+            if !appimage.trim().is_empty() && std::path::Path::new(&appimage).exists() {
+                return appimage;
+            }
         }
-    }
-    if let Some(home) = dirs::home_dir() {
-        let installed = home.join(".local/bin/kestrel");
-        if installed.exists() {
-            return installed.to_string_lossy().to_string();
+        if let Some(home) = dirs::home_dir() {
+            let installed = home.join(".local/bin/kestrel");
+            if installed.exists() {
+                return installed.to_string_lossy().to_string();
+            }
         }
     }
     std::env::current_exe()
@@ -290,6 +335,10 @@ fn command_exists(bin: &str) -> bool {
 /// own global-hotkey listener instead, so we avoid registering both (which
 /// would toggle the window twice).
 pub fn sync_desktop_shortcuts(settings: &KestrelSettings) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        // macOS and Windows use the built-in global-hotkey listener.
+        return None;
+    }
     let exe = exe_path_string();
     let combo = settings.shortcuts.spotlight.trim();
     if combo.is_empty() {
